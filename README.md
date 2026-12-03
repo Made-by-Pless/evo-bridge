@@ -3,12 +3,12 @@
 Turns a Divoom Timebox Evo (16×16 LED speaker) into a status light for Claude Code. A small pet on the display shows whether Claude is thinking, working, waiting for you, done, or hit an error.
 
 ```
-Claude Code hooks ──curl──▶ laptop bridge (http://127.0.0.1:8787) ──laptop Bluetooth──▶ Timebox Evo
+Claude Code hooks ──curl──▶ computer bridge (http://127.0.0.1:8787) ──Bluetooth──▶ Timebox Evo
 ```
 
 There are two ways to run the bridge, with the same HTTP API and the same art:
 
-- **Laptop bridge** (current setup, no extra hardware): a small Node program on the computer running Claude Code talks to the Evo over the laptop's own Bluetooth. See [Laptop bridge](#laptop-bridge).
+- **Computer bridge** (current setup, no extra hardware): a small Node program on the computer running Claude Code talks to the Evo over its own Bluetooth. See [Computer bridge](#computer-bridge).
 - **ESP32 bridge:** a board on Wi-Fi (`http://evo.local`) holds the Bluetooth link, so the Evo works for any computer on the network. See steps 1–2 below, and set `EVO_URL=http://evo.local` for the hook.
 
 | State | Looks like | Sent when |
@@ -24,13 +24,25 @@ There are two ways to run the bridge, with the same HTTP API and the same art:
 | `error` | red, `!`, shaking | a tool call failed |
 | `clock` | the Evo's own clock | everything idle for 2 minutes |
 
+The computer bridge sets the Evo's clock from the computer's time every time it connects and once an hour after that.
+
 With several Claude Code sessions, the display shows the most urgent one (needs_input > error > working > thinking > done > idle). It only goes idle once every session has finished.
 
-## Themes
+### Unread markers
 
-Seven art sets, all with the same states. Pick one on the companion app's Display tab, or set `"theme"` in `config.json`; the laptop bridge switches at once.
+Computer bridge only: each session that waits for you gets one pixel along the top of the display, from the left, oldest session first. Orange means it needs your input, red that it hit an error, and green that it finished. A green marker stays after the pet has gone back to idle, until you send that session a new prompt, close it, or choose **Clear markers** in the companion app (or its tray menu), so you can see at a glance how many sessions finished while you were away. While there are markers the idle pet stays instead of the clock, because the Evo's own clock can't carry them. Switch them off on the companion app's Display tab, or with `"unreadMarkers": false` in `config.json`.
 
-| Theme | Idea |
+### Dismissing an alert
+
+Computer bridge only: when you've seen a question or an error and don't want it on the Evo any more (you answered in the terminal, pressed Esc, or the error doesn't matter), dismiss it. Select the session on the companion app's Status tab and click **Dismiss**, or choose **Dismiss all** in the tray menu. The session goes back to idle and loses its marker, and the Evo shows the next most urgent session, or the idle pet, straight away. An error that already had the next state queued behind it moves on to that state. The session alerts again with its next question, error or finish.
+
+## Characters
+
+Fourteen characters (art sets), all with the same states; the last five are for Christmas. Pick one from the grid on the companion app's Display tab, or set `"theme"` in `config.json`; the computer bridge switches at once.
+
+![Every character, left to right in the table's order, in six states, top to bottom: idle, thinking, working, needs input, done and error](docs/characters.png)
+
+| Character (`theme`) | Idea |
 |---|---|
 | `blip` (default) | The original pet: a round blob whose colour shows the state. |
 | `robot` | A robot head: the antenna light shows the state, the screen shows the work. |
@@ -39,8 +51,15 @@ Seven art sets, all with the same states. Pick one on the companion app's Displa
 | `sprout` | A potted plant: sways when idle, grows while working, droops when it needs you, blooms when done. |
 | `weather` | A little sky: stars when idle, rain while working, a rainbow when it needs you, sun when done. |
 | `terminal` | Plain text: a blinking cursor, a progress bar, `?`, `OK` and `ERR`. |
+| `owl` | An owl on a branch: sleeps when idle, watches its talons while working, stares wide-eyed when it needs you, flaps its wings when done. |
+| `fox` | A sitting fox: sleeps when idle, swishes its tail while working, pricks up its ears when it needs you, wags its tail when done. |
+| `santa` | Santa's face: the pompom on his hat swings, he calls out when he needs you and smiles when done. |
+| `snowman` | A snowman in falling snow: waves his stick arms when he needs you, throws them up when done. |
+| `reindeer` | A reindeer with a glowing red nose: it flashes orange when it needs you and turns green when done. |
+| `tree` | A Christmas tree whose lights show the state: blue while working, orange when it needs you, all lit when done. |
+| `bauble` | A Christmas ball whose colour shows the state: it swings gently when idle and cracks on an error. |
 
-Preview sheets (one row per state) are in `tools/art/preview/` (`sheet.png` is Blip). The themes are code in `tools/art/themes/`; after changing one, run `npm run art` in `tools/` to re-render the GIFs.
+The characters are code in `tools/art/themes/`. After changing or adding one, run `npm run art` in `tools/` to re-render the GIFs, plus a preview sheet per character (one row per state) in `tools/art/preview/` (`sheet.png` is Blip; not committed). Run `npm run characters` to redraw the picture above.
 
 ## Layout
 
@@ -50,17 +69,17 @@ firmware/   PlatformIO project for the ESP32 bridge
   include/config.h        timings, rate limit, transport, escaping flag
   include/secrets.h       your Wi-Fi + Evo MAC (gitignored; copy the .example)
   test/host/run.sh        PC-side tests for the encoder and state machine
-bridge/     laptop bridge: HTTP server + Bluetooth link, no ESP32 needed
-companion/  tray app for the laptop bridge: status, brightness, settings, service
+bridge/     computer bridge: HTTP server + Bluetooth link, no ESP32 needed
+companion/  tray app for the computer bridge: status, brightness, settings, service
 hooks/      evo-hook.sh + settings snippet for ~/.claude/settings.json
 tools/      pixel art + the script that turns it into states.h
 ```
 
-## Laptop bridge
+## Computer bridge
 
 Needs Node 18+ and a Python with Bluetooth sockets. Fedora's `/usr/bin/python3` has them; Homebrew's Python doesn't, so the bridge uses `/usr/bin/python3` unless `EVO_PYTHON` says otherwise.
 
-1. Pair the Evo with the laptop in Bluetooth settings (PIN `0000` if asked). Unplug the ESP32 bridge if it is running: the Evo takes only one data connection.
+1. Pair the Evo with the computer in Bluetooth settings (PIN `0000` if asked). Unplug the ESP32 bridge if it is running: the Evo takes only one data connection.
 2. Install the art tools once: `(cd tools && npm install)`.
 3. Put a random token in `~/.config/evo-bridge/token` (for example `openssl rand -hex 16`). The hook reads the same file.
 4. Run it: `node bridge/evo-bridge.js`. It finds the paired device named `TimeBox…` (or set `EVO_MAC`), listens on `127.0.0.1:8787` (`EVO_PORT`), and reconnects by itself if the Evo goes away.
@@ -68,18 +87,18 @@ Needs Node 18+ and a Python with Bluetooth sockets. Fedora's `/usr/bin/python3` 
 
 **macOS:** pair the Evo in System Settings → Bluetooth, then run `bridge/install-launchd.sh` (needs Node and the Xcode command line tools). macOS has no RFCOMM sockets and lets only apps use Bluetooth, so the script builds a small helper app, `bridge/macos/EvoLink.app`, which holds the link; the bridge talks to it over `~/.config/evo-bridge/link.sock`. Both start at login. The first time, macOS asks whether EvoLink may use Bluetooth: click Allow. Run the script again after changing `EvoLink.swift` (macOS may ask again); `--remove` undoes it. Logs: `~/Library/Logs/evo-bridge.log` and `evo-link.log`. The companion app's Service and Settings tabs still use Linux tools (`systemctl`, `bluetoothctl`).
 
-The laptop bridge reads the art straight from `tools/art`, so after `npm run build` just restart it; there's nothing to flash. It accepts requests only from this computer, with the same token, `Host` and `Origin` checks as the ESP32. Its state machine (`bridge/state-machine.js`) is a port of the firmware's; `node bridge/test-state-machine.js` runs the same tests against it.
+The computer bridge reads the art straight from `tools/art`, so after `npm run build` just restart it; there's nothing to flash. It accepts requests only from this computer, with the same token, `Host` and `Origin` checks as the ESP32. Its state machine (`bridge/state-machine.js`) is a port of the firmware's; `node bridge/test-state-machine.js` runs the same tests against it.
 
 `bridge/rfcomm-pipe.py` holds the Bluetooth connection: bytes from the bridge go to the Evo, and it exits when the link drops so the bridge can reconnect.
 
-Settings live in `~/.config/evo-bridge/config.json`: which Evo, brightness, and the timings from [Tuning](#tuning) (in ms; `idleToClockMs: 0` turns the clock off). Every field is optional. The companion app edits this file for you, and changes apply without a restart.
+Settings live in `~/.config/evo-bridge/config.json`: which Evo, brightness, character (`theme`), unread markers, and the timings from [Tuning](#tuning) (in ms; `idleToClockMs: 0` turns the clock off). Every field is optional. The companion app edits this file for you, and changes apply without a restart.
 
 ### Companion app
 
-A small tray app for the laptop bridge (Qt, so it looks native on KDE):
+A small tray app for the computer bridge (Qt, so it looks native on KDE):
 
-- **Status:** what the Evo shows, whether it's connected, and each Claude Code session. The tray icon takes the pet's colour.
-- **Display:** brightness, the [theme](#themes), scrolling text, preview each animation, and open the art editor.
+- **Status:** what the Evo shows, whether it's connected, and each Claude Code session by project folder, with the ones waiting for you marked; [dismiss](#dismissing-an-alert) the ones you've seen. The tray icon takes the pet's colour, and its tooltip counts the waiting sessions.
+- **Display:** brightness, the [character](#characters), the [unread markers](#unread-markers), scrolling text, preview each animation, and open the art editor.
 - **Settings:** pick the Evo from your paired devices, and change the timings.
 - **Service:** start, stop or restart the bridge, start it at login, and read its log.
 
@@ -95,9 +114,9 @@ companion/install.sh               # adds "Evo companion" to the app menu
 - Pencil, fill and colour picker. Left-click paints with the chosen colour; right-click paints black, which means the LEDs are off.
 - A frame list: add, duplicate, delete, clear and reorder frames, and set how long each one shows (in 10 ms steps).
 - Onion skin (shows the previous frame faintly), a live preview, and undo/redo (Ctrl+Z / Ctrl+Shift+Z).
-- **Try on Evo** shows your version for a few seconds without saving. **Save** writes `tools/art/custom/<state>.gif`, and the laptop bridge uses it right away. **Use starter art** deletes your version.
+- **Try on Evo** shows your version for a few seconds without saving. **Save** writes `tools/art/custom/<state>.gif`, and the computer bridge uses it right away. **Use starter art** deletes your version.
 
-The editor works on the current theme, and saved art is an ordinary 16×16 GIF in `tools/art/custom/<theme>/`, so the ESP32 can use it too: run `npm run states -- --theme <theme>` in `tools/` and reflash.
+The editor works on the current character, and saved art is an ordinary 16×16 GIF in `tools/art/custom/<theme>/`, so the ESP32 can use it too: run `npm run states -- --theme <theme>` in `tools/` and reflash.
 
 Or run `companion/evo-companion.py` directly. Closing the window keeps it in the tray; quit from the tray menu. The Service tab can also open it in the tray at login, or make it always start minimized in the tray. `companion/install.sh --remove` takes the menu entry away.
 
@@ -195,9 +214,9 @@ The setup page only offers Wi-Fi setup. Its firmware-upload, erase and info page
 1. Make the script executable (it already is in git): `chmod +x hooks/evo-hook.sh`.
 2. Merge `hooks/settings.snippet.json` into the `hooks` section of `~/.claude/settings.json`. Replace `/ABSOLUTE/PATH/TO` with this repo's path. If you already have hooks for an event, add this entry to its list instead of replacing it.
 3. Save the bridge token for the hook in `~/.config/evo-bridge/token` (see step 2), or set `EVO_TOKEN`. The hook passes it to curl on stdin, so it doesn't show up in the process list.
-4. The hook talks to the laptop bridge (`http://127.0.0.1:8787`) by default. For the ESP32, set `EVO_URL` to `http://evo.local` or, faster, the board's IP address (for example in your shell profile, or in the `env` section of `settings.json`): `"env": { "EVO_URL": "http://192.168.1.50" }`.
+4. The hook talks to the computer bridge (`http://127.0.0.1:8787`) by default. For the ESP32, set `EVO_URL` to `http://evo.local` or, faster, the board's IP address (for example in your shell profile, or in the `env` section of `settings.json`): `"env": { "EVO_URL": "http://192.168.1.50" }`.
 
-The hook sends its request in the background with a 1-second timeout. If the bridge is unplugged, Claude Code doesn't notice. Each request carries the event time (`&t=`), so the bridge ignores requests that arrive out of order. To see what the hook would send, run:
+The hook sends its request in the background with a 1-second timeout. If the bridge is unplugged, Claude Code doesn't notice. Each request carries the event time (`&t=`), so the bridge ignores requests that arrive out of order, and the project folder's name (`&name=`), which the companion app shows. To see what the hook would send, run:
 
 ```bash
 echo '{"hook_event_name":"PreToolUse","session_id":"t1","tool_name":"Bash"}' | EVO_HOOK_DEBUG=1 hooks/evo-hook.sh
@@ -222,23 +241,25 @@ echo '{"hook_event_name":"PreToolUse","session_id":"t1","tool_name":"Bash"}' | E
 Every endpoint except `/` requires all three of these:
 
 - **`X-Evo-Token` header** matching `BRIDGE_TOKEN`. Otherwise the bridge returns 401.
-- **`Host` header** of `evo.local`, `evo` or the bridge's IP (laptop bridge: `127.0.0.1:8787` or `localhost:8787`). Otherwise it returns 403. This blocks web pages from reaching the bridge through DNS rebinding.
+- **`Host` header** of `evo.local`, `evo` or the bridge's IP (computer bridge: `127.0.0.1:8787` or `localhost:8787`). Otherwise it returns 403. This blocks web pages from reaching the bridge through DNS rebinding.
 - **No `Origin` header.** Otherwise it returns 403. Browsers add one; curl and the hook don't.
 
 Together, these mean a web page you visit can't drive the display, and other devices on your network need the token. The token travels in plain HTTP, so someone sniffing your Wi-Fi could still read it. That's acceptable for a display, but don't reuse the token anywhere else.
 
 | Request | Effect |
 |---|---|
-| `GET /state/<state>?session_id=<id>&t=<ms>` | Report a session's state. `end` removes the session. `t` is optional; older events than the newest seen are dropped. |
+| `GET /state/<state>?session_id=<id>&t=<ms>&name=<project>` | Report a session's state. `end` removes the session. `t` is optional; older events than the newest seen are dropped. `name` is optional and computer bridge only: a label for the session (the hook sends the project folder's name). |
+| `POST /unread/clear` | Computer bridge only: finished sessions stop counting as [unread](#unread-markers). |
+| `POST /dismiss[?session_id=ID]` | Computer bridge only: [dismiss](#dismissing-an-alert) every session that waits for you, or just that one. Answers `{"dismissed": n}`. |
 | `POST /text` | Body (or form field `text`) scrolls across the display. Optional `?color=RRGGBB`. The current state returns after a few seconds. |
 | `GET /brightness/<0-100>` | Set display brightness. |
 | `GET /status` | JSON: transport, connected, displayed state, active text, Wi-Fi network, sessions. |
-| `GET /config`, `POST /config` | Laptop bridge only: read or change the settings (JSON, see `bridge/config.js`). |
-| `GET /preview/<state>` | Laptop bridge only: show that state's animation for 5 seconds. |
-| `GET /themes` | Laptop bridge only: the themes with a preview each; switch with `POST /config {"theme": "robot"}`. |
-| `GET /art`, `GET /art/<state>` | Laptop bridge only (all `/art` routes take `?theme=`, default the current one): which states have custom art; a state's frames as JSON. |
-| `POST /art/<state>` | Laptop bridge only: save frames (`{"frames":[{"pixels":[256 × "rrggbb"],"ms":100}]}`) as `tools/art/custom/<state>.gif`. |
-| `POST /art/<state>/try`, `DELETE /art/<state>` | Laptop bridge only: show frames without saving; go back to the starter art. |
+| `GET /config`, `POST /config` | Computer bridge only: read or change the settings (JSON, see `bridge/config.js`). |
+| `GET /preview/<state>` | Computer bridge only: show that state's animation for 5 seconds. |
+| `GET /themes` | Computer bridge only: the themes with a preview each; switch with `POST /config {"theme": "robot"}`. |
+| `GET /art`, `GET /art/<state>` | Computer bridge only (all `/art` routes take `?theme=`, default the current one): which states have custom art; a state's frames as JSON. |
+| `POST /art/<state>` | Computer bridge only: save frames (`{"frames":[{"pixels":[256 × "rrggbb"],"ms":100}]}`) as `tools/art/custom/<state>.gif`. |
+| `POST /art/<state>/try`, `DELETE /art/<state>` | Computer bridge only: show frames without saving; go back to the starter art. |
 | `POST /wifi/reset` | ESP32 only: reboot into the Wi-Fi setup hotspot (the saved network is kept). |
 
 ## Changing the art
@@ -256,7 +277,7 @@ Reflash afterwards. The firmware only replays the bytes generated here; all imag
 
 ## Tuning
 
-Laptop bridge: use the companion app, or edit `~/.config/evo-bridge/config.json`. ESP32: everything is in `firmware/include/config.h`, and each value can be overridden with a `-D` flag in `platformio.ini`:
+Computer bridge: use the companion app, or edit `~/.config/evo-bridge/config.json`. ESP32: everything is in `firmware/include/config.h`, and each value can be overridden with a `-D` flag in `platformio.ini`:
 
 - `EVO_MSG_INTERVAL_MS` (60): gap between messages. The Evo drops the link above about 30 messages/s.
 - `EVO_WORKING_DEBOUNCE_MS`, `EVO_MIN_DISPLAY_MS`, `EVO_ERROR_HOLD_MS`: anti-flicker timings.
@@ -267,14 +288,21 @@ Laptop bridge: use the companion app, or edit `~/.config/evo-bridge/config.json`
 ## Tests
 
 ```bash
+./test.sh
+```
+
+runs everything, and GitHub Actions runs the same on every push. The suites are:
+
+```bash
 firmware/test/host/run.sh
 (cd tools && npm test)
 node bridge/test-state-machine.js
 node bridge/test-config.js
+node bridge/test-markers.js
 node bridge/test-art-routes.js
 ```
 
-The first command compiles the protocol encoder and state machine for the PC. It checks them against byte-for-byte output from the Node library (text, brightness, framing of every state) and covers debounce, error hold, multi-session, out-of-order events, stale sessions, timeout, and `millis()` wrap-around behavior. The second checks the PC-side encoder against the library's frozen output (all starter states, text, brightness) and tests GIF compositing and scaling.
+The first of these compiles the protocol encoder and state machine for the PC. It checks them against byte-for-byte output from the Node library (text, brightness, framing of every state) and covers debounce, error hold, multi-session, out-of-order events, stale sessions, timeout, and `millis()` wrap-around behavior. The second checks the PC-side encoder against the library's frozen output (all starter states, text, brightness) and tests GIF compositing and scaling.
 
 ## Phase 2: inside the case (not started)
 

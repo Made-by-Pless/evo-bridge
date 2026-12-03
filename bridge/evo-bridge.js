@@ -1,9 +1,11 @@
 #!/usr/bin/env node
-// Laptop bridge: the same HTTP API as the ESP32 firmware, but this computer's
+// Computer bridge: the same HTTP API as the ESP32 firmware, but this computer's
 // own Bluetooth talks to the Evo. No extra board needed.
 //
-//   GET  /state/<name>?session_id=<id>&t=<ms>
+//   GET  /state/<name>?session_id=<id>&t=<ms>&name=<project>
 //        name: idle | thinking | working[_bash|_edit|_read] | needs_input | done | error | end
+//   POST /unread/clear         finished sessions stop counting as unread
+//   POST /dismiss?session_id=  seen: sessions waiting for you (all, or that one) go back to idle
 //   POST /text                 body = text (or form field text=), ?color=RRGGBB
 //   GET  /brightness/<0-100>
 //   GET  /status               JSON
@@ -46,9 +48,11 @@ const artIo = require('../tools/art-io');
 const themes = require('../tools/art/themes');
 const { StateMachine, NAMES, isWorking } = require('./state-machine');
 const config = require('./config');
+const markers = require('./markers');
 const MSG_INTERVAL_MS = 60;
 const BACKOFF_MIN_MS = 2000;
 const BACKOFF_MAX_MS = 60000;
+const TIME_SYNC_MS = 60 * 60 * 1000; // set the Evo's clock from this computer this often
 const TEXT_BASE_MS = 4000;
 const TEXT_PER_CHAR_MS = 350;
 const TEXT_MAX_MS = 30000;
@@ -160,6 +164,7 @@ async function connect() {
       // The Evo shows whatever it had: send our screen again.
       showCurrent();
       if (brightness !== null) sender.sendNext(encode.brightness(brightness)[0]);
+      syncTime();
     }
   });
   // A failed spawn may emit only 'error'; a normal end emits 'exit'. Handle once.
@@ -206,14 +211,51 @@ let STATES = {};
 let overlay = null; // text or a preview on top of the state: { kind, label, msgs, until }
 let brightness = cfg.brightness;
 
+// The Evo keeps its own time and drifts, and knows nothing of summer time:
+// give it this computer's clock on every connect and once an hour.
+let timeSynced = null; // when the Evo last got the time (Date), for /status
+function syncTime() {
+  if (!connected) return;
+  const d = new Date();
+  sender.sendNext(encode.datetime(d)[0]);
+  timeSynced = d;
+}
+
 function stateMessages(s) {
   if (Object.hasOwn(STATES, s)) return STATES[s].msgs;
   if (isWorking(s) && Object.hasOwn(STATES, 'working')) return STATES.working.msgs;
   return [];
 }
 
+// The state's animation with the unread markers drawn on it. Encoded on
+// first use; markerCache is emptied whenever the art changes.
+let markerCache = new Map();
+function markedMessages(s, marks) {
+  const name = !Object.hasOwn(STATES, s) && isWorking(s) ? 'working' : s;
+  const art = Object.hasOwn(STATES, name) ? STATES[name] : null;
+  if (!marks.length || !art || !art.frames) return stateMessages(s);
+  const key = `${name}|${marks.join(',')}`;
+  if (!markerCache.has(key)) {
+    const frames = art.frames.map(({ pixels, ms }) => ({ pixels: markers.draw(pixels, marks), ms }));
+    markerCache.set(key, art.animated ? encode.animation(frames) : encode.picture(frames[0].pixels));
+  }
+  return markerCache.get(key);
+}
+
+// What the state screen is: the state, and a marker per session that waits
+// for you. The Evo's own clock cannot carry markers, so the idle pet stays
+// while there are any.
+function screen() {
+  const marks = cfg.unreadMarkers ? machine.unread() : [];
+  const state = machine.displayed === 'clock' && marks.length ? 'idle' : machine.displayed;
+  return { state, marks };
+}
+
+let shown = ''; // the screen() last sent, to notice marker changes
 function showCurrent() {
-  sender.replace(overlay ? overlay.msgs : stateMessages(machine.displayed));
+  const { state, marks } = screen();
+  shown = `${state}|${marks.join(',')}`;
+  sender.replace(overlay ? overlay.msgs : markedMessages(state, marks));
 }
 
 function update() {
@@ -222,10 +264,9 @@ function update() {
     overlay = null;
     showCurrent();
   }
-  if (machine.tick(t)) {
-    log(`[state] ${machine.displayed}`);
-    if (!overlay) showCurrent();
-  }
+  if (machine.tick(t)) log(`[state] ${machine.displayed}`);
+  const { state, marks } = screen();
+  if (!overlay && `${state}|${marks.join(',')}` !== shown) showCurrent();
   sender.loop(t);
 }
 
@@ -249,6 +290,7 @@ function authorized(req, res) {
 }
 
 const cleanId = (raw) => String(raw || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+const cleanName = (raw) => String(raw || '').replace(/[^A-Za-z0-9._-]/g, '').slice(0, 40);
 
 function readBody(req, limit = 4096) {
   return new Promise((resolve, reject) => {
@@ -284,8 +326,10 @@ function handleState(name, url, res) {
   const seq = Number(url.searchParams.get('t')) || 0;
   const t = now();
   if (name === 'end') machine.end(sid, t, seq);
-  else if (NAMES.includes(name)) machine.report(sid, name, t, seq);
-  else return send(res, 404, `unknown state: ${name}\n`);
+  else if (NAMES.includes(name)) {
+    machine.report(sid, name, t, seq);
+    machine.label(sid, cleanName(url.searchParams.get('name')));
+  } else return send(res, 404, `unknown state: ${name}\n`);
   update();
   send(res, 200, `ok ${machine.displayed}\n`);
 }
@@ -319,19 +363,21 @@ function handleBrightness(value, res) {
 function handleStatus(res) {
   const t = now();
   const sessions = [...machine.sessions.values()].filter((s) => !s.ended)
-    .map((s) => ({ id: s.id, state: s.state, idle_s: Math.floor((t - s.lastSeen) / 1000) }));
+    .map((s) => ({ id: s.id, name: s.name, state: s.state, unread: s.unread, idle_s: Math.floor((t - s.lastSeen) / 1000) }));
   send(res, 200, JSON.stringify({
-    transport: 'laptop-bluetooth',
+    transport: 'computer-bluetooth',
     evo: MAC || null,
     connected,
-    state: machine.displayed,
+    state: screen().state, // what is on screen: the idle pet stands in for the clock under markers
     state_for_s: Math.floor((t - machine.displayedSince) / 1000),
     text: overlay && overlay.kind === 'text' ? overlay.label : null,
     preview: overlay && overlay.kind === 'preview' ? overlay.label : null,
     queued: sender.queue.length,
     sent: sender.sent,
     brightness,
+    time_synced: timeSynced ? timeSynced.toISOString() : null,
     theme: cfg.theme,
+    unread_markers: cfg.unreadMarkers,
     uptime_s: Math.floor(process.uptime()),
     sessions,
   }) + '\n', 'application/json');
@@ -371,9 +417,10 @@ let activeTheme = null; // the theme STATES holds
 async function reloadState(state, theme) {
   await themeLoad; // a theme switch in progress read the files before this save
   if (theme !== activeTheme) return; // edited another theme; nothing on screen changes
-  const { msgs } = await buildStateMessages(state, { theme });
+  const { msgs, frames, animated } = await buildStateMessages(state, { theme });
   if (theme !== activeTheme) return; // switched while loading
-  STATES[state] = { msgs };
+  STATES[state] = { msgs, frames, animated };
+  markerCache = new Map();
   if (!overlay) showCurrent(); // the displayed state may be the one that changed
 }
 
@@ -388,7 +435,9 @@ function loadTheme(theme) {
     try {
       const built = await buildStates({ theme });
       if (gen !== themeGen) return null;
-      STATES = Object.fromEntries(Object.entries(built).map(([k, v]) => [k, { msgs: v.msgs }]));
+      STATES = Object.fromEntries(Object.entries(built)
+        .map(([k, v]) => [k, { msgs: v.msgs, frames: v.frames, animated: v.animated }]));
+      markerCache = new Map();
       activeTheme = theme;
       log(`[art] theme: ${theme}`);
       if (!overlay) showCurrent();
@@ -505,6 +554,8 @@ async function handleConfig(req, res) {
     if (brightness !== null) sender.sendNext(encode.brightness(brightness)[0]);
   }
   if (cfg.mac !== before.mac && !process.env.EVO_MAC) relink();
+  // Show the new character even if the Evo had gone to its clock.
+  if (cfg.theme !== before.theme && machine.wake(now())) log(`[state] ${machine.displayed}`);
   log('[config] saved');
   update();
   send(res, 200, configJson(), 'application/json');
@@ -519,11 +570,13 @@ function relink() {
   else reconnectTimer = setTimeout(connect, 500); // a lookup is running; go again after it
 }
 
-const ROOT = 'Evo bridge (laptop)\n'
+const ROOT = 'Evo bridge (computer)\n'
   + '  GET  /state/<idle|thinking|working|working_bash|working_edit|working_read|needs_input|done|error|end>?session_id=ID\n'
   + '  POST /text   (body = text, ?color=RRGGBB)\n'
   + '  GET  /brightness/<0-100>\n'
   + '  GET  /status\n'
+  + '  POST /unread/clear\n'
+  + '  POST /dismiss[?session_id=ID]\n'
   + '  GET  /config, POST /config (JSON)\n'
   + '  GET  /preview/<state>\n'
   + '  GET|POST|DELETE /art/<state>, POST /art/<state>/try\n';
@@ -536,6 +589,17 @@ const server = http.createServer((req, res) => {
   if (p === '/status' && req.method === 'GET') return handleStatus(res);
   if (p === '/text' && req.method === 'POST') return handleText(req, url, res).catch(() => send(res, 500, 'error\n'));
   if (p.startsWith('/state/')) return handleState(p.slice(7), url, res);
+  if (p === '/unread/clear' && req.method === 'POST') {
+    machine.clearUnread();
+    update();
+    return send(res, 200, 'ok\n');
+  }
+  if (p === '/dismiss' && req.method === 'POST') {
+    const n = machine.dismiss(now(), url.searchParams.get('session_id'));
+    if (n) log(`[state] dismissed ${n}; showing ${machine.displayed}`);
+    update();
+    return send(res, 200, JSON.stringify({ dismissed: n }) + '\n', 'application/json');
+  }
   if (p.startsWith('/brightness/')) return handleBrightness(p.slice(12), res);
   if (p.startsWith('/preview/')) return handlePreview(p.slice(9), res);
   if (p === '/themes' && req.method === 'GET') return send(res, 200, themesJson(), 'application/json');
@@ -570,6 +634,7 @@ process.on('SIGTERM', shutdown);
   showCurrent();
   connect();
   setInterval(update, 20);
+  setInterval(syncTime, TIME_SYNC_MS);
 })().catch((e) => {
   console.error(e.message || e);
   process.exit(1);

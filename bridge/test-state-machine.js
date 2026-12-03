@@ -132,6 +132,110 @@ test('eviction keeps a session waiting for the user', () => {
   assert(m.sessions.has('waiting'));
 });
 
+test('unread: done stays unread after it fades to idle, until the session moves on', () => {
+  const m = sm();
+  m.report('a', 'working', 0); m.tick(0);
+  assert.deepStrictEqual(m.unread(), []);
+  m.report('a', 'done', 1000); m.tick(1000);
+  assert.deepStrictEqual(m.unread(), ['done']);
+  m.tick(1000 + T.doneHoldMs);
+  assert.strictEqual(m.displayed, 'idle');
+  assert.deepStrictEqual(m.unread(), ['done']);
+  m.report('a', 'thinking', 50000);
+  assert.deepStrictEqual(m.unread(), []);
+});
+
+test('unread: one entry per waiting session, oldest session first; end clears', () => {
+  const m = sm();
+  m.report('a', 'working', 0); m.report('b', 'working', 0); m.report('c', 'working', 0);
+  m.report('c', 'needs_input', 10); m.report('a', 'done', 20);
+  assert.deepStrictEqual(m.unread(), ['done', 'needs_input']);
+  m.report('c', 'working_bash', 30); // answered
+  assert.deepStrictEqual(m.unread(), ['done']);
+  m.report('b', 'error', 40);
+  assert.deepStrictEqual(m.unread(), ['done', 'error']);
+  m.report('b', 'working', 50); // queued behind the error hold
+  assert.deepStrictEqual(m.unread(), ['done', 'error']);
+  m.tick(40 + T.errorHoldMs);
+  assert.deepStrictEqual(m.unread(), ['done']);
+  m.end('a', 5000);
+  assert.deepStrictEqual(m.unread(), []);
+});
+
+test('clearUnread forgets finished sessions, not ones that still wait', () => {
+  const m = sm();
+  m.report('a', 'done', 0); m.report('b', 'needs_input', 0); m.report('c', 'error', 0);
+  m.report('d', 'done', 0); m.tick(T.doneHoldMs);
+  assert.deepStrictEqual(m.unread(), ['done', 'needs_input', 'error', 'done']);
+  m.clearUnread();
+  assert.deepStrictEqual(m.unread(), ['needs_input', 'error']);
+  m.report('a', 'done', T.doneHoldMs + 10); // finishing again is unread again
+  assert.deepStrictEqual(m.unread(), ['done', 'needs_input', 'error']);
+});
+
+test('label names a live session', () => {
+  const m = sm();
+  m.report('a', 'working', 0);
+  m.label('a', 'my-project'); m.label('a', ''); m.label('nope', 'x');
+  assert.strictEqual(m.sessions.get('a').name, 'my-project');
+  assert.strictEqual(m.sessions.size, 1);
+});
+
+test('wake: from the clock back to the idle pet, and the clock waits again', () => {
+  const m = sm();
+  m.tick(0);
+  assert(m.tick(120000) && m.displayed === 'clock');
+  assert(m.wake(130000) && m.displayed === 'idle');
+  assert(!m.tick(249999) && m.displayed === 'idle');
+  assert(m.tick(250000) && m.displayed === 'clock');
+});
+
+test('wake: does nothing while a session is busy', () => {
+  const m = sm();
+  m.report('a', 'working', 0); m.tick(0);
+  assert(!m.wake(100) && m.displayed === 'working');
+});
+
+test('dismiss: a question goes back to idle at once, without its marker', () => {
+  const m = sm();
+  m.report('a', 'needs_input', 0); m.tick(0);
+  assert.strictEqual(m.dismiss(100), 1);
+  assert.strictEqual(m.displayed, 'idle'); // no minimum display time
+  assert.strictEqual(m.sessions.get('a').state, 'idle');
+  assert.deepStrictEqual(m.unread(), []);
+  assert(!m.tick(T.idleToClockMs + 99) && m.tick(T.idleToClockMs + 100) && m.displayed === 'clock');
+});
+
+test('dismiss: one session; the other keeps waiting and stays on screen', () => {
+  const m = sm();
+  m.report('a', 'error', 0);
+  m.report('b', 'needs_input', 10); m.tick(10);
+  assert.strictEqual(m.dismiss(100, 'b'), 1);
+  assert.strictEqual(m.displayed, 'error');
+  assert.deepStrictEqual(m.unread(), ['error']);
+  assert.strictEqual(m.dismiss(200, 'nope'), 0);
+});
+
+test('dismiss: an error moves on to the state queued behind it', () => {
+  const m = sm();
+  m.report('a', 'error', 0); m.tick(0);
+  m.report('a', 'working', 500); // held behind the error
+  m.dismiss(600);
+  assert.strictEqual(m.sessions.get('a').state, 'working');
+  assert.strictEqual(m.displayed, 'working');
+});
+
+test('dismiss: busy sessions are left alone; a faded done marker is cleared', () => {
+  const m = sm();
+  m.report('a', 'done', 0);
+  m.tick(T.doneHoldMs); // a: idle, still unread
+  m.report('b', 'working', T.doneHoldMs); m.tick(T.doneHoldMs);
+  assert.strictEqual(m.dismiss(T.doneHoldMs + 100), 1);
+  assert.deepStrictEqual(m.unread(), []);
+  assert.strictEqual(m.sessions.get('b').state, 'working');
+  assert.strictEqual(m.displayed, 'working');
+});
+
 let failed = 0;
 for (const { name, fn } of tests) {
   try {

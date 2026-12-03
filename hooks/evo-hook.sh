@@ -4,7 +4,7 @@
 # the HTTP call runs in the background and every error is swallowed.
 #
 # Environment:
-#   EVO_URL        bridge address (default http://127.0.0.1:8787, the laptop
+#   EVO_URL        bridge address (default http://127.0.0.1:8787, the computer
 #                  bridge; http://evo.local or the board's IP for the ESP32)
 #   EVO_TOKEN      shared secret (BRIDGE_TOKEN in the firmware's secrets.h), or
 #   EVO_TOKEN_FILE file holding it (default ~/.config/evo-bridge/token)
@@ -78,6 +78,12 @@ esac
 # Keep the session id URL-safe (the bridge strips anything else anyway).
 session="${session//[^A-Za-z0-9_-]/}"
 url="$EVO_URL/state/$state?session_id=${session:-default}&t=$stamp"
+# The project folder's name, so the companion app can say which session waits.
+project="$(field .cwd)"
+project="${project%/}"
+project="${project##*/}"
+project="${project//[^A-Za-z0-9._-]/}"
+[[ -n "$project" && "$state" != end ]] && url="$url&name=${project:0:40}"
 
 if [[ "${EVO_HOOK_DEBUG:-0}" == 1 ]]; then
   echo "$url"
