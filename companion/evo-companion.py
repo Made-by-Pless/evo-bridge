@@ -1,10 +1,12 @@
-#!/usr/bin/python3
+#!/usr/bin/env python3
 """Evo companion: a small settings and status app for the computer bridge.
 
 Shows what the Evo is displaying, sets brightness, sends text, previews the
 animations, edits the bridge's settings (Evo device, timings) and controls
-the evo-bridge systemd user service. Lives in the system tray; the tray icon
-takes the pet's colour for the current state.
+the bridge service (the evo-bridge systemd user service on Linux; the
+launchd agents from bridge/install-launchd.sh on macOS). Lives in the system
+tray (the menu bar on macOS); the tray icon takes the pet's colour for the
+current state.
 
     evo-companion.py [--hidden]     --hidden: start in the tray only
 
@@ -13,7 +15,7 @@ takes the pet's colour for the current state.
 
 Talks to the bridge at EVO_URL (default http://127.0.0.1:8787) with the token
 from EVO_TOKEN or ~/.config/evo-bridge/token, like the hook. Needs PySide6
-(Fedora: python3-pyside6).
+(Fedora: python3-pyside6; on macOS companion/install.sh puts it in a venv).
 """
 import json
 import os
@@ -35,7 +37,19 @@ from PySide6.QtWidgets import (
 URL = os.environ.get("EVO_URL", "http://127.0.0.1:8787").rstrip("/")
 TOKEN_FILE = Path(os.environ.get("EVO_TOKEN_FILE", Path.home() / ".config/evo-bridge/token"))
 SERVICE = "evo-bridge"
-AUTOSTART = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart/evo-companion.desktop"
+MACOS = sys.platform == "darwin"
+# macOS: launchd agents (bridge/install-launchd.sh) instead of systemd.
+LAUNCHD = f"gui/{os.getuid()}"
+AGENTS_DIR = Path.home() / "Library/LaunchAgents"
+LINK_LABEL = "dk.madebypless.evo-link"
+BRIDGE_LABEL = "dk.madebypless.evo-bridge"
+APP_LABEL = "dk.madebypless.evo-companion"
+APP_BUNDLE = Path.home() / "Applications/Evo Companion.app"
+LOG_DIR = Path.home() / "Library/Logs"
+if MACOS:
+    AUTOSTART = AGENTS_DIR / f"{APP_LABEL}.plist"
+else:
+    AUTOSTART = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart/evo-companion.desktop"
 HERE = Path(__file__).resolve().parent
 THEME_COLUMNS = 5  # the character picker's grid
 MAC_RE = re.compile(r"([0-9A-F]{2}(?::[0-9A-F]{2}){5})", re.I)
@@ -68,6 +82,73 @@ def exec_quote(path):
     """A path as one argument in a .desktop Exec line."""
     escaped = "".join("\\" + c if c in '"`$\\' else c for c in str(path))
     return '"' + escaped.replace("%", "%%") + '"'
+
+
+def launchctl_script(verb):
+    """A shell command doing `systemctl --user <verb> evo-bridge` with launchd.
+
+    Acts on both agents: EvoLink (the Bluetooth link) and the bridge."""
+    link, bridge = (f"{LAUNCHD}/{label}" for label in (LINK_LABEL, BRIDGE_LABEL))
+    plists = " ".join(f'"{AGENTS_DIR}/{label}.plist"' for label in (LINK_LABEL, BRIDGE_LABEL))
+    missing = (f'for f in {plists}; do [ -f "$f" ] || {{ echo "Not installed: run bridge/install-launchd.sh"; exit 1; }}; done\n')
+    if verb == "start":
+        body = "".join(
+            f'launchctl print {t} >/dev/null 2>&1 || launchctl bootstrap {LAUNCHD} "{AGENTS_DIR}/{label}.plist" || '
+            f'{{ echo "Cannot load {label}: turn on starting the bridge at login first."; exit 1; }}\n'
+            f"launchctl kickstart {t} || exit 1\n"
+            for t, label in ((link, LINK_LABEL), (bridge, BRIDGE_LABEL)))
+    elif verb == "stop":  # both exit 0 on SIGTERM, so launchd leaves them stopped
+        body = f"launchctl kill TERM {bridge}; launchctl kill TERM {link}; exit 0\n"
+    elif verb == "restart":
+        body = f"launchctl kickstart -k {link} && launchctl kickstart -k {bridge}\n"
+    elif verb in ("enable", "disable"):
+        body = f"launchctl {verb} {link} && launchctl {verb} {bridge}\n"
+    else:
+        raise ValueError(verb)
+    return ["/bin/sh", "-c", missing + body]
+
+
+def tail(path, lines):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 200 * lines))
+            return b"\n".join(f.read().splitlines()[-lines:]).decode("utf-8", "replace")
+    except OSError as e:
+        return f"({e.strerror}: {path})"
+
+
+def paired_devices(out):
+    """[(MAC, name)] from `bluetoothctl devices Paired` or, on macOS,
+    `system_profiler -json SPBluetoothDataType`."""
+    if not MACOS:
+        return [(m.group(1).upper(), m.group(2)) for m in
+                (re.match(r"Device ([0-9A-F:]{17}) (.*)", line.strip(), re.I) for line in out.splitlines()) if m]
+    try:
+        info = json.loads(out)["SPBluetoothDataType"][0]
+    except (ValueError, KeyError, IndexError, TypeError):
+        return []
+    found = []
+    for key in ("device_connected", "device_not_connected"):
+        for entry in info.get(key) or []:
+            for name, d in entry.items():
+                mac = (d.get("device_address") or "").replace("-", ":").upper()
+                if MAC_RE.fullmatch(mac):
+                    found.append((mac, name))
+    return found
+
+
+def set_dock_icon(shown):
+    """macOS: show the Dock icon only while a window is open, like other menu
+    bar apps. Needs PyObjC (companion/install.sh installs it)."""
+    if not MACOS:
+        return
+    try:
+        from AppKit import NSApplication
+    except ImportError:
+        return
+    # 0 = regular app (Dock icon), 1 = accessory (menu bar only)
+    NSApplication.sharedApplication().setActivationPolicy_(0 if shown else 1)
 
 
 def read_token():
@@ -638,12 +719,13 @@ class Window(QMainWindow):
             current = self._device_mac()
             self.device.clear()
             self.device.addItem("Automatic (the paired TimeBox)", "")
-            for line in out.splitlines():
-                m = re.match(r"Device ([0-9A-F:]{17}) (.*)", line.strip(), re.I)
-                if m:
-                    self.device.addItem(f"{m.group(2)}  ({m.group(1)})", m.group(1).upper())
+            for mac, name in paired_devices(out):
+                self.device.addItem(f"{name}  ({mac})", mac)
             self._select_device(current if current is not None else (self.config or {}).get("config", {}).get("mac", ""))
-        self.run(["bluetoothctl", "devices", "Paired"], done)
+        if MACOS:
+            self.run(["/usr/sbin/system_profiler", "-json", "SPBluetoothDataType"], done)
+        else:
+            self.run(["bluetoothctl", "devices", "Paired"], done)
 
     def _select_device(self, mac):
         for i in range(self.device.count()):
@@ -709,14 +791,29 @@ class Window(QMainWindow):
     def systemctl(self, verb):
         def done(code, out):
             if code != 0:
-                QMessageBox.warning(self, "Service", out.strip() or f"systemctl {verb} failed")
+                QMessageBox.warning(self, "Service", out.strip() or f"{verb} failed")
             self.refresh_service()
             QTimer.singleShot(1500, self.load_log)
             if verb in ("start", "restart"):
                 QTimer.singleShot(1500, self.load_config)
-        self.run(["systemctl", "--user", verb, SERVICE], done)
+        self.run(launchctl_script(verb) if MACOS else ["systemctl", "--user", verb, SERVICE], done)
 
     def refresh_service(self):
+        if MACOS:
+            def state(code, out):
+                if code != 0:
+                    text = "not installed (run bridge/install-launchd.sh)"
+                else:
+                    m = re.search(r"^\s*state = (\S+)", out, re.M)
+                    text = "active" if m and m.group(1) == "running" else "inactive"
+                self.service_label.setText(f"Bridge service: {text}")
+
+            def enabled(_code, out):
+                m = re.search(rf'"{re.escape(BRIDGE_LABEL)}" => (\w+)', out)
+                self.autostart.setChecked(not (m and m.group(1) in ("disabled", "true")))
+            self.run(["launchctl", "print", f"{LAUNCHD}/{BRIDGE_LABEL}"], state)
+            self.run(["launchctl", "print-disabled", LAUNCHD], enabled)
+            return
         self.run(["systemctl", "--user", "is-active", SERVICE],
                  lambda _c, out: self.service_label.setText(f"Bridge service: {out.strip() or 'unknown'}"))
         self.run(["systemctl", "--user", "is-enabled", SERVICE],
@@ -726,9 +823,14 @@ class Window(QMainWindow):
         def done(_code, out):
             self.log.setPlainText(out)
             self.log.verticalScrollBar().setValue(self.log.verticalScrollBar().maximum())
+        if MACOS:
+            done(0, f"── EvoLink (Bluetooth) ──\n{tail(LOG_DIR / 'evo-link.log', 40)}\n\n"
+                    f"── Bridge ──\n{tail(LOG_DIR / 'evo-bridge.log', 200)}")
+            return
         self.run(["journalctl", "--user", "-u", SERVICE, "-n", "200", "--no-pager", "-o", "cat"], done)
 
     def open_editor(self, state=None):
+        set_dock_icon(True)
         from art_editor import ArtEditor  # next to this file
         if self.editor is None:
             self.editor = ArtEditor(self.bridge)
@@ -742,7 +844,9 @@ class Window(QMainWindow):
 
     def set_app_autostart(self, on):
         try:
-            if on:
+            if MACOS:
+                self._mac_app_autostart(on)
+            elif on:
                 AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
                 AUTOSTART.write_text(
                     "[Desktop Entry]\nType=Application\nName=Evo companion\n"
@@ -753,17 +857,40 @@ class Window(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "Autostart", str(e))
 
+    def _mac_app_autostart(self, on):
+        import plistlib
+        import subprocess
+        if not on:
+            subprocess.run(["launchctl", "bootout", f"{LAUNCHD}/{APP_LABEL}"], capture_output=True)
+            AUTOSTART.unlink(missing_ok=True)
+            return
+        if APP_BUNDLE.exists():
+            args = ["/usr/bin/open", "-g", "-a", str(APP_BUNDLE), "--args", "--hidden"]
+        else:
+            args = [sys.executable, str(HERE / "evo-companion.py"), "--hidden"]
+        AUTOSTART.parent.mkdir(parents=True, exist_ok=True)
+        with open(AUTOSTART, "wb") as f:
+            # Loaded at the next login; RunAtLoad opens the app once.
+            plistlib.dump({"Label": APP_LABEL, "ProgramArguments": args, "RunAtLoad": True,
+                           "LimitLoadToSessionType": "Aqua", "ProcessType": "Interactive"}, f)
+
     # ---- window -------------------------------------------------------------
 
     def show_window(self):
+        set_dock_icon(True)
         self.show()
         self.raise_()
         self.activateWindow()
         self.refresh_service()
 
+    def hidden_to_tray(self):
+        if not (self.editor and self.editor.isVisible()):
+            set_dock_icon(False)
+
     def toggle_window(self):
         if self.isVisible():
             self.hide()
+            self.hidden_to_tray()
         else:
             self.show_window()
 
@@ -771,6 +898,7 @@ class Window(QMainWindow):
         if self.tray and not self.quitting:
             e.ignore()
             self.hide()
+            self.hidden_to_tray()
         else:
             e.accept()
 
@@ -787,6 +915,13 @@ def prefs():
 
 
 def main():
+    if MACOS:
+        try:  # the menu bar's app name; it is Python's otherwise
+            from Foundation import NSBundle
+            info = NSBundle.mainBundle().localizedInfoDictionary() or NSBundle.mainBundle().infoDictionary()
+            info["CFBundleName"] = "Evo Companion"
+        except ImportError:
+            pass
     app = QApplication(sys.argv)
     app.setApplicationName("Evo companion")
     app.setDesktopFileName("evo-companion")
@@ -797,6 +932,8 @@ def main():
     hidden = "--hidden" in sys.argv or prefs().value("start_minimized", False, type=bool)
     if not hidden or not w.tray:
         w.show()
+    else:
+        set_dock_icon(False)
     sys.exit(app.exec())
 
 
