@@ -21,6 +21,8 @@ input="$(cat 2>/dev/null || true)"
 # Event time in ms. Requests run in the background and can arrive out of
 # order; the bridge drops any event older than the newest it has seen.
 stamp="$(date +%s%3N 2>/dev/null)"
+# BSD date (macOS) has no %N and prints e.g. "17962927443N".
+[[ "$stamp" =~ ^[0-9]+$ ]] || stamp="$(perl -MTime::HiRes=time -e 'printf "%d", time()*1000' 2>/dev/null)"
 [[ "$stamp" =~ ^[0-9]+$ ]] || stamp=0
 
 field() {

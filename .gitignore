@@ -10,3 +10,5 @@ tools/test/.tmp/
 *.btsnoop
 __pycache__/
 *.pyc
+bridge/macos/build/
+.venv/
