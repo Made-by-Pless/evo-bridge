@@ -14,7 +14,9 @@ const ART = path.join(tmp, 'custom');
 
 const bridge = spawn(process.execPath, [path.join(__dirname, 'evo-bridge.js')], {
   env: { ...process.env, EVO_PORT: String(PORT), EVO_TOKEN: TOKEN, EVO_MAC: '00:00:00:00:00:01',
-    EVO_CONFIG: path.join(tmp, 'config.json'), EVO_ART_CUSTOM_DIR: ART, EVO_PYTHON: '/bin/false' },
+    EVO_CONFIG: path.join(tmp, 'config.json'), EVO_ART_CUSTOM_DIR: ART, EVO_PYTHON: '/bin/false',
+    // macOS: never reach the real EvoLink, which would drop the live bridge's link.
+    EVO_LINK_SOCK: path.join(tmp, 'no-link.sock') },
   stdio: ['ignore', 'pipe', 'inherit'],
 });
 

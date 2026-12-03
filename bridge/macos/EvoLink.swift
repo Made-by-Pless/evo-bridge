@@ -15,6 +15,7 @@ import Foundation
 import IOBluetooth
 
 setvbuf(stdout, nil, _IOLBF, 0)
+signal(SIGPIPE, SIG_IGN) // a client that hangs up must not kill us
 func log(_ msg: String) { print("[evolink] \(msg)") }
 
 guard CommandLine.arguments.count > 1 else {
