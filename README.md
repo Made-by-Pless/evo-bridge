@@ -85,6 +85,8 @@ Needs Node 18+ and a Python with Bluetooth sockets. Fedora's `/usr/bin/python3` 
 4. Run it: `node bridge/evo-bridge.js`. It finds the paired device named `TimeBox…` (or set `EVO_MAC`), listens on `127.0.0.1:8787` (`EVO_PORT`), and reconnects by itself if the Evo goes away.
 5. To start it automatically at login, install the systemd user service; see the comments in `bridge/evo-bridge.service`.
 
+**macOS:** pair the Evo in System Settings → Bluetooth, then run `bridge/install-launchd.sh` (needs Node and the Xcode command line tools). macOS has no RFCOMM sockets and lets only apps use Bluetooth, so the script builds a small helper app, `bridge/macos/EvoLink.app`, which holds the link; the bridge talks to it over `~/.config/evo-bridge/link.sock`. Both start at login. The first time, macOS asks whether EvoLink may use Bluetooth: click Allow. Run the script again after changing `EvoLink.swift` (macOS may ask again); `--remove` undoes it. Logs: `~/Library/Logs/evo-bridge.log` and `evo-link.log`. The companion app's Service and Settings tabs still use Linux tools (`systemctl`, `bluetoothctl`).
+
 The computer bridge reads the art straight from `tools/art`, so after `npm run build` just restart it; there's nothing to flash. It accepts requests only from this computer, with the same token, `Host` and `Origin` checks as the ESP32. Its state machine (`bridge/state-machine.js`) is a port of the firmware's; `node bridge/test-state-machine.js` runs the same tests against it.
 
 `bridge/rfcomm-pipe.py` holds the Bluetooth connection: bytes from the bridge go to the Evo, and it exits when the link drops so the bridge can reconnect.

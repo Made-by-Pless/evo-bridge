@@ -32,7 +32,10 @@
 //   EVO_TOKEN       shared secret, or
 //   EVO_TOKEN_FILE  file holding it (default ~/.config/evo-bridge/token)
 //   EVO_PYTHON      Python with Bluetooth sockets (default /usr/bin/python3)
+//   EVO_LINK_SOCK   macOS: EvoLink's socket (default ~/.config/evo-bridge/link.sock)
 const http = require('http');
+const net = require('net');
+const { EventEmitter } = require('events');
 const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
@@ -61,6 +64,30 @@ const PORT = Number(process.env.EVO_PORT || 8787);
 const CHANNEL = Number(process.env.EVO_CHANNEL || 1);
 const PYTHON = process.env.EVO_PYTHON || '/usr/bin/python3';
 const PIPE = path.join(__dirname, 'rfcomm-pipe.py');
+// macOS has no RFCOMM sockets and lets only app bundles use Bluetooth, so the
+// EvoLink helper app (bridge/macos) holds the link; we talk to it over a Unix
+// socket. 'auto' there means the paired device named TimeBox*.
+const MACOS = process.platform === 'darwin';
+const LINK_SOCK = process.env.EVO_LINK_SOCK || path.join(os.homedir(), '.config', 'evo-bridge', 'link.sock');
+const targetOk = (t) => config.MAC_RE.test(t) || (MACOS && t === 'auto');
+
+// A child-process-shaped wrapper around the EvoLink socket, so connect()
+// handles both links the same way.
+function openLink(mac) {
+  const link = new EventEmitter();
+  const sock = net.createConnection(LINK_SOCK);
+  link.stdin = sock;
+  link.stdout = sock;
+  link.kill = () => sock.destroy();
+  sock.on('connect', () => sock.write(`open ${mac} ${CHANNEL}\n`));
+  sock.on('data', (d) => {
+    const m = String(d).match(/^connected ([0-9A-F:]{17})/m);
+    if (m) MAC = m[1];
+  });
+  sock.on('error', (e) => link.emit('error', e));
+  sock.on('close', () => link.emit('exit', 'link closed'));
+  return link;
+}
 
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 let cfg = config.load(log);
@@ -80,6 +107,7 @@ function readToken() {
 function findEvo() {
   if (process.env.EVO_MAC) return Promise.resolve(process.env.EVO_MAC);
   if (cfg.mac) return Promise.resolve(cfg.mac);
+  if (MACOS) return Promise.resolve('auto');
   return new Promise((resolve) => {
     execFile('bluetoothctl', ['devices', 'Paired'], { encoding: 'utf8', timeout: 5000 }, (err, out) => {
       const m = !err && out.match(/^Device ([0-9A-F:]{17}) TimeBox/im);
@@ -116,14 +144,14 @@ async function connect() {
   MAC = await findEvo();
   connecting = false;
   if (stopping) return;
-  if (!config.MAC_RE.test(MAC)) {
+  if (!targetOk(MAC)) {
     // Keep serving HTTP, so the companion app can pick the Evo.
     if (backoff === BACKOFF_MIN_MS) log('[bt] no Evo: pair it (PIN 0000), or choose it in the companion app');
     reconnectTimer = setTimeout(connect, backoff);
     backoff = Math.min(backoff * 2, BACKOFF_MAX_MS);
     return;
   }
-  const child = spawn(PYTHON, [PIPE, MAC, String(CHANNEL)], { stdio: ['pipe', 'pipe', 'inherit'] });
+  const child = MACOS ? openLink(MAC) : spawn(PYTHON, [PIPE, MAC, String(CHANNEL)], { stdio: ['pipe', 'pipe', 'inherit'] });
   pipe = child;
   child.stdin.on('error', () => {}); // EPIPE when it exits; handled below
   let gone = false;
@@ -141,7 +169,7 @@ async function connect() {
   });
   // A failed spawn may emit only 'error'; a normal end emits 'exit'. Handle once.
   child.on('error', (e) => {
-    log(`[bt] cannot run ${PYTHON}: ${e.message}`);
+    log(MACOS ? `[bt] EvoLink: ${e.message}` : `[bt] cannot run ${PYTHON}: ${e.message}`);
     onGone('error');
   });
   child.on('exit', (code) => onGone(code));
